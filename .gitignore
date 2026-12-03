@@ -1,0 +1,22 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Downloaded model files and caches
+/models/
+.cache/
+.pytest_cache/
+
+# Local credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
