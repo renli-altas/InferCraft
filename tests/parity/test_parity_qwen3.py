@@ -12,6 +12,7 @@ RUN_SLOW = os.environ.get("RUN_SLOW") == "1"
 
 
 @unittest.skipUnless(RUN_SLOW, "慢测试：设置 RUN_SLOW=1 打开")
+@unittest.skipUnless(torch.cuda.is_available(), "需要 CUDA")
 @unittest.skipUnless(MODEL_DIR.exists(), f"缺少本地权重 {MODEL_DIR}")
 class TestParityWithHF(unittest.TestCase):
     @classmethod

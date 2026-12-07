@@ -84,13 +84,34 @@ RUN_SLOW=1 python -m unittest tests.test_qwen3_hf_ref -v
 
 **验收标准**
 ```bash
-python -m unittest tests.test_paged_attention -v   # kernel 与 SDPA 参考实现一致
-python benchmarks/bench_throughput.py --num-seqs 32
-# 1) 输出与阶段 1 逐 token 一致（同一 seed、greedy）
+.venv/bin/python -m unittest tests.test_paged_attention -v
+RUN_SLOW=1 .venv/bin/python -m unittest tests.parity.test_parity_stage2 -v
+RUN_SLOW=1 .venv/bin/python -m unittest tests.parity.test_stability_stage2_bf16 -v
+# 吞吐脚本尚需补充；性能验收继续使用 BF16：
+# python benchmarks/bench_throughput.py --num-seqs 32
+# 1) FP32 与 HF greedy 32 token 逐 token 一致，prefill max|Δlogits| < 2e-4
 # 2) 32 并发下总吞吐 ≥ 4 × 阶段 1 单请求吞吐
-# 3) 压测结束后 block_pool.stats() 全部归零（无泄漏）
+# 3) 结束后 block_pool.status(): free == total，active == cached == 0
 # 4) 抢占路径：把 num_gpu_blocks 调到很小，程序不崩、不重复输出
 ```
+
+**数值验收口径（2026-12-07 更新）**
+
+- **FP32 正确性**：禁用 TF32，直接与同精度 HF 对照；覆盖单请求、变长批、动态加入和
+  强制抢占，严格比较全部 32 个 greedy token。FP32 模型和 KV 均使用 FP32。
+- **BF16 稳定性**：使用相同 batch 和相同输入前缀，对照独立分页 KV 上的 SDPA；每步
+  使用参考 token 推进两条路径。检查有限值、按参考 logits 最大幅值归一化的最大误差、
+  相对 L2 误差与 KL(reference || candidate)，并检查候选明显分离时的 argmax。
+- BF16 的 `eps = 0.0078125`。归一化最大误差、相对 L2 的预算均为 `4*eps`；KL 预算为
+  `eps` nats。参考 top1/top2 间隔大于 `4*eps*max(1, |top1|, |top2|)` 时要求排序一致；
+  其余情况记录为近似并列。每个稳定性场景必须实际覆盖明显分离的候选，不能全部跳过。
+- 这些是显式验收预算，并非任意深层网络的舍入误差定理。检查器还包含负向测试，确保串请求、
+  NaN 与明显分离候选的排序翻转会失败。
+
+本机原版 HF 在 BF16 下，batch=1 与 batch=3 的同一 prompt 也会生成不同 token；因此，
+BF16 跨批大小逐 token 一致单独作为可复现性研究指标，不再作为分页逻辑正确性的必要条件。
+诊断可运行 `.venv/bin/python benchmarks/diagnose_stage2.py hf-control`，原始证据见
+[stage2-diagnostics.json](../benchmarks/results/stage2-diagnostics.json)。
 
 **参考**：`nano-vllm/nanovllm/engine/{scheduler,block_manager}.py`（最短实现）、
 `mini-sglang/python/minisgl/scheduler/{prefill,decode}.py`（工程化版本）、

@@ -35,6 +35,8 @@ class AttentionMetadata:
     block_table: torch.Tensor  # [batch, max_blocks] int32
     max_query_len: int
     max_seq_len: int
+    # None allows callers without a decode-only bound to use max_seq_len.
+    max_decode_seq_len: int | None = None
 
     @property
     def num_tokens(self) -> int:

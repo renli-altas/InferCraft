@@ -83,17 +83,17 @@ class Sampler:
         ) -> None:
         self.device=device
         self.base_seed=seed
-        self._generator:dict[int, torch.Generator]={}
+        self._generators:dict[int, torch.Generator]={}
 
     def _generator(self,seed:int|None)->torch.Generator | None:
         """返回一个随机数生成器，按请求 seed 派生。"""
         if seed is None:
             return None
-        if seed not in self._generator:
+        if seed not in self._generators:
             g=torch.Generator(device=self.device)
             g.manual_seed(seed)
-            self._generator[seed]=g
-        return self._generator[seed]
+            self._generators[seed]=g
+        return self._generators[seed]
 
     def sample(
             self,
@@ -101,6 +101,8 @@ class Sampler:
             params: SamplingParams,
             prev_ids: list[int] | None = None,
             request_seed: int | None = None,
+            *,
+            generator: torch.Generator | None = None,
         ) -> int:
         """``logits`` 形状 [vocab]，返回 token id。"""
         if logits.dim() != 1:
@@ -108,7 +110,9 @@ class Sampler:
         if params.is_greedy:
             return int(torch.argmax(logits).item())
         probs = logits_to_probs(logits, params, prev_ids)
-        g = self._generator(request_seed if request_seed is not None else self.base_seed)
+        g = generator if generator is not None else self._generator(
+            request_seed if request_seed is not None else self.base_seed
+        )
         return int(torch.multinomial(probs, 1, generator=g).item())
 
     def sample_batch(

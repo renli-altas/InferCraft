@@ -7,7 +7,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from ..attention.base import AttentionMetadata, KVCachePool
+from ..attention.base import AttentionBackend, AttentionMetadata, KVCachePool
 from ..attention.naive import NaiveKVCache, sdpa_attention
 from ..config import ModelConfig
 from ..layers.norm import RMSNorm, RotaryEmbedding
@@ -54,9 +54,11 @@ class Qwen3Attention(nn.Module):
         x: torch.Tensor,  # [seq_len, hidden_size]
         rope: RotaryEmbedding,
         positions: torch.Tensor,  # [seq_len]
-        kv_cache: NaiveKVCache,
+        kv_cache: KVCachePool,
         layer_idx: int,
         start_pos: int,
+        attn_meta: AttentionMetadata | None = None,
+        attn_backend: AttentionBackend | None = None,
     ) -> torch.Tensor:
         seq_len = x.size(0)
         q = self.q_proj(x).view(seq_len, self.num_heads, self.head_dim)
@@ -65,14 +67,22 @@ class Qwen3Attention(nn.Module):
         q = rope(self.q_norm(q), positions)
         k = rope(self.k_norm(k), positions)
 
-        kv_cache.store(layer_idx, start_pos, k, v)
-        total = start_pos + seq_len
-        out =sdpa_attention(
-            q,
-            kv_cache.k_cache(layer_idx)[:total],
-            kv_cache.v_cache(layer_idx)[:total],
-            is_causal=seq_len > 1,
-        )
+        if attn_meta is not None:
+            if attn_backend is None:
+                raise ValueError("分页前向需要设置 attn_backend")
+            # 后端按 slot_mapping 写入本轮 KV，并通过页表读取各请求的历史。
+            out = attn_backend.forward(q, k, v, attn_meta, layer_idx=layer_idx, kv_cache=kv_cache)
+        else:
+            if not isinstance(kv_cache, NaiveKVCache):
+                raise TypeError("分页 KV 缓存需要提供 attn_meta")
+            kv_cache.store(layer_idx, start_pos, k, v)
+            total = start_pos + seq_len
+            out = sdpa_attention(
+                q,
+                kv_cache.k_cache(layer_idx)[:total],
+                kv_cache.v_cache(layer_idx)[:total],
+                is_causal=seq_len > 1,
+            )
         return self.o_proj(out.reshape(seq_len, self.num_heads * self.head_dim))
 
 class Qwen3DecoderLayer(nn.Module):
@@ -88,11 +98,16 @@ class Qwen3DecoderLayer(nn.Module):
         x: torch.Tensor,  # [seq_len, hidden_size]
         rope: RotaryEmbedding,
         positions: torch.Tensor,  # [seq_len]
-        kv_cache: NaiveKVCache,
+        kv_cache: KVCachePool,
         layer_idx: int,
         start_pos: int,
+        attn_meta: AttentionMetadata | None = None,
+        attn_backend: AttentionBackend | None = None,
     ) -> torch.Tensor:
-        attn_out = self.self_attn(self.input_layernorm(x), rope, positions, kv_cache, layer_idx, start_pos)
+        attn_out = self.self_attn(
+            self.input_layernorm(x), rope, positions, kv_cache, layer_idx, start_pos,
+            attn_meta=attn_meta, attn_backend=attn_backend,
+        )
         x = x + attn_out
         x = x + self.mlp(self.post_attention_layernorm(x))
         return x
@@ -102,6 +117,7 @@ class Qwen3ForCausalLM(InferenceModel):
 
     def __init__(self, cfg: ModelConfig, device: torch.device, dtype: torch.dtype) -> None:
         super().__init__(cfg,device,dtype)
+        self.attn_backend: AttentionBackend | None = None
         self.embed_tokens = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
         self.layers = nn.ModuleList(Qwen3DecoderLayer(cfg) for _ in range(cfg.num_hidden_layers))
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
@@ -138,16 +154,29 @@ class Qwen3ForCausalLM(InferenceModel):
         kv_cache: KVCachePool,
         attn_meta: AttentionMetadata | None = None,
     ) -> torch.Tensor:
-        if attn_meta is not None:
-            raise NotImplementedError("分页注意力在阶段 2/3 实现；当前只支持 NaiveKVCache")
-        if not isinstance(kv_cache, NaiveKVCache):
-            raise TypeError("阶段 1 只接受 NaiveKVCache")
-        start = kv_cache.length
+        if attn_meta is None:
+            if not isinstance(kv_cache, NaiveKVCache):
+                raise TypeError("分页 KV 缓存需要提供 attn_meta")
+            start = kv_cache.length
+        else:
+            if self.attn_backend is None:
+                raise ValueError("分页前向需要设置 attn_backend")
+            # 分页位置由每个请求的元数据决定，不使用共享的连续缓存长度。
+            start = 0
         x = self.embed_tokens(input_ids)
         for i, layer in enumerate(self.layers):
-            x = layer(x, self.rope, positions, kv_cache, i, start)
+            x = layer(
+                x, self.rope, positions, kv_cache, i, start,
+                attn_meta=attn_meta, attn_backend=self.attn_backend,
+            )
         x = self.norm(x)
-        return self.lm_head(x[-1:]).float()
+        if attn_meta is None:
+            last_hidden = x[-1:]
+        else:
+            # 扁平批内每个请求都要保留一行 logits，供 Runner 按请求采样。
+            last_indices = attn_meta.query_start_loc[1:].long() - 1
+            last_hidden = x.index_select(0, last_indices)
+        return self.lm_head(last_hidden).float()
 
     def load_weights(self, weight_loader: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         used: set[str] = set()
