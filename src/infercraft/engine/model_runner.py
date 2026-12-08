@@ -13,6 +13,7 @@ from ..kv_cache.paged_pool import PagedKVCachePool
 from ..models.qwen3 import Qwen3ForCausalLM
 from .sampler import Sampler
 from .scheduler import Batch
+from .graph import DecodeGraphRunner
 
 class ModelRunner:
     def __init__(self, config: EngineConfig, device: Device) -> None:
@@ -30,6 +31,7 @@ class ModelRunner:
         torch_device = device.torch_device
         backend = TritonPagedAttentionBackend(cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim)
         self.model = Qwen3ForCausalLM.from_pretrained(config.model_path, torch_device, dtype)
+        self.model.set_fused_ops(config.enable_fused_ops)
         self.model.attn_backend = backend
         num_blocks = cache.num_gpu_blocks
         if num_blocks is None:
@@ -51,6 +53,9 @@ class ModelRunner:
             cfg.num_key_value_heads, cfg.head_dim, dtype, torch_device,
         )
         self.sampler = Sampler(torch_device, config.seed)
+        self.graph_runner = DecodeGraphRunner(
+            self.model, self.kv_cache, config.max_num_seqs, config.max_model_len
+        )if config.enable_cuda_graph else None
 
     def prepare_inputs(self, batch: Batch) -> tuple[torch.Tensor, torch.Tensor, AttentionMetadata]:
         """构建 RoPE 位置、物理槽位、请求页表以及扁平批边界。"""
@@ -99,7 +104,9 @@ class ModelRunner:
     def execute(self, batch: Batch) -> torch.Tensor:
         """执行分页前向，返回扁平批的 logits。"""
         input_ids, positions, metadata = self.prepare_inputs(batch)
-        return self.model(input_ids=input_ids, positions=positions, attn_meta=metadata, kv_cache=self.kv_cache)
+        if self.graph_runner is not None and metadata.max_query_len == 1:
+            return self.graph_runner.run(input_ids, positions, metadata)
+        return self.model(input_ids=input_ids, positions=positions, kv_cache=self.kv_cache, attn_meta=metadata)
 
     def sample(self, logits: torch.Tensor, batch:Batch) -> list[int]:
         indices = batch.sample_indices

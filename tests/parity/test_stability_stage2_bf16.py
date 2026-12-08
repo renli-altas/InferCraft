@@ -31,7 +31,12 @@ class TestStage2BF16Stability(unittest.TestCase):
         from infercraft.engine.model_runner import ModelRunner
         from infercraft.kv_cache.paged_pool import PagedKVCachePool
 
-        config = EngineConfig.from_model_dir(str(MODEL_DIR), dtype="bfloat16", max_model_len=256, max_num_seqs=4)
+        # Keep the stage 2 input trajectory: this comparison isolates paged
+        # attention, while stage 3 fusion is checked separately.
+        config = EngineConfig.from_model_dir(
+            str(MODEL_DIR), dtype="bfloat16", max_model_len=256,
+            max_num_seqs=4, enable_fused_ops=False,
+        )
         config = replace(config, cache=replace(config.cache, num_gpu_blocks=64))
         cls.runner = ModelRunner(config, Device(DeviceType.CUDA))
         cfg = config.model

@@ -10,6 +10,45 @@ from __future__ import annotations
 import torch
 from torch import nn
 
+try:
+    import triton
+    import triton.language as tl
+except ImportError:
+    triton = None
+
+if triton is not None:
+    @triton.jit
+    def _norm(X, Residual, Weight, Out, Sum, WIDTH: tl.constexpr,
+              EPS: tl.constexpr, ADD: tl.constexpr, TILE: tl.constexpr):
+        row = tl.program_id(0)
+        col = tl.arange(0, TILE)
+        x = tl.load(X + row * WIDTH + col, col < WIDTH, other=0)
+        if ADD:
+            residual = tl.load(Residual + row * WIDTH + col, col < WIDTH, other=0)
+            x = (x + residual).to(x.dtype)
+            tl.store(Sum + row * WIDTH + col, x, col < WIDTH)
+        variance = tl.sum(x.to(tl.float32) * x.to(tl.float32), 0) / WIDTH
+        scale = tl.rsqrt(variance + EPS)
+        normalized = (x.to(tl.float32) * scale).to(x.dtype)
+        weight = tl.load(Weight + col, col < WIDTH, other=0)
+        tl.store(Out + row * WIDTH + col, normalized * weight, col < WIDTH)
+
+def fused_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float, residual = None):
+    if not x.is_cuda or triton is None:
+        summed = x if residual is None else x + residual
+        result = rms_norm(summed, weight, eps)
+        return result if residual is None else (result, summed)
+    x = x.contiguous()
+    width = x.shape[-1]
+    out = torch.empty_like(x)
+    summed = torch.empty_like(x) if residual is not None else out
+    _norm[(x.numel()//width,)](
+        x, residual if residual is not None else x, weight, out, summed,
+        width, eps, residual is not None, triton.next_power_of_2(width),
+        enable_fp_fusion=False,
+    )
+    return out if residual is None else (out, summed)
+
 def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     """RMSNorm：不减去均值，只按均方根缩放。公式见 docs/00-architecture.md。
     # x: [batch, seq_len, hidden_size]
@@ -27,9 +66,14 @@ class RMSNorm(nn.Module):
         super().__init__()
         self.weight = nn.Parameter(torch.ones(hidden_size))
         self.eps = eps
+        self.fused = True
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return rms_norm(x, self.weight, self.eps)
+    def forward(self, x: torch.Tensor, residual: torch.Tensor | None = None):
+        if self.fused:
+            return fused_rms_norm(x, self.weight, self.eps, residual)
+        summed = x if residual is None else x + residual
+        result = rms_norm(summed, self.weight, self.eps)
+        return result if residual is None else (result, summed)
 
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
     """HF 约定（非 interleaved）：后半段取负放到前面。"""

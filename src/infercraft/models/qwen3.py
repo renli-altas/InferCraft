@@ -7,6 +7,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from ..layers.linear import MergedLinear, swiglu
+
 from ..attention.base import AttentionBackend, AttentionMetadata, KVCachePool
 from ..attention.naive import NaiveKVCache, sdpa_attention
 from ..config import ModelConfig
@@ -25,15 +27,20 @@ def _default_dtype(dtype: torch.dtype) -> Iterator[None]:
         torch.set_default_dtype(old)
 
 class Qwen3MLP(nn.Module):
-    """Qwen3 MLP：GELU + 线性 + 线性。"""
+    """Qwen3 MLP，支持合并 gate/up 投影与融合 SwiGLU。"""
 
     def __init__(self, cfg: ModelConfig) -> None:
         super().__init__()
         self.gate_proj = nn.Linear(cfg.hidden_size, cfg.intermediate_size, bias=False)
         self.up_proj = nn.Linear(cfg.hidden_size, cfg.intermediate_size, bias=False)
         self.down_proj = nn.Linear(cfg.intermediate_size, cfg.hidden_size, bias=False)
+        self.gate_up_proj = MergedLinear(cfg.hidden_size, (cfg.intermediate_size, cfg.intermediate_size))
+        self.gate_up_proj.bind(self.gate_proj, self.up_proj)
+        self.fused = True
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.fused:
+            return self.down_proj(swiglu(self.gate_up_proj(x)))
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 class Qwen3Attention(nn.Module):
@@ -46,6 +53,11 @@ class Qwen3Attention(nn.Module):
         self.k_proj = nn.Linear(cfg.hidden_size, self.num_key_value_heads * self.head_dim, bias=False)
         self.v_proj = nn.Linear(cfg.hidden_size, self.num_key_value_heads * self.head_dim, bias=False)
         self.o_proj = nn.Linear(self.num_heads * self.head_dim, cfg.hidden_size, bias=False)
+        self.qkv_proj = MergedLinear(cfg.hidden_size,
+            (self.num_heads * self.head_dim, self.num_key_value_heads * self.head_dim, self.num_key_value_heads * self.head_dim
+        ))
+        self.qkv_proj.bind(self.q_proj, self.k_proj, self.v_proj)
+        self.fused = True
         self.q_norm = RMSNorm(cfg.head_dim, cfg.rms_norm_eps)
         self.k_norm = RMSNorm(cfg.head_dim, cfg.rms_norm_eps)
 
@@ -61,9 +73,13 @@ class Qwen3Attention(nn.Module):
         attn_backend: AttentionBackend | None = None,
     ) -> torch.Tensor:
         seq_len = x.size(0)
-        q = self.q_proj(x).view(seq_len, self.num_heads, self.head_dim)
-        k = self.k_proj(x).view(seq_len, self.num_key_value_heads, self.head_dim)
-        v = self.v_proj(x).view(seq_len, self.num_key_value_heads, self.head_dim)
+        if self.fused:
+            q, k, v = self.qkv_proj(x).split(self.qkv_proj.sizes, dim=-1)
+        else:
+            q, k, v = self.q_proj(x), self.k_proj(x), self.v_proj(x)
+        q = q.reshape(seq_len, self.num_heads, self.head_dim)
+        k = k.reshape(seq_len, self.num_key_value_heads, self.head_dim)
+        v = v.reshape(seq_len, self.num_key_value_heads, self.head_dim)
         q = rope(self.q_norm(q), positions)
         k = rope(self.k_norm(k), positions)
 
@@ -96,6 +112,7 @@ class Qwen3DecoderLayer(nn.Module):
     def forward(
         self,
         x: torch.Tensor,  # [seq_len, hidden_size]
+        residual,
         rope: RotaryEmbedding,
         positions: torch.Tensor,  # [seq_len]
         kv_cache: KVCachePool,
@@ -103,14 +120,18 @@ class Qwen3DecoderLayer(nn.Module):
         start_pos: int,
         attn_meta: AttentionMetadata | None = None,
         attn_backend: AttentionBackend | None = None,
-    ) -> torch.Tensor:
-        attn_out = self.self_attn(
-            self.input_layernorm(x), rope, positions, kv_cache, layer_idx, start_pos,
+    ):
+        if residual is None:
+            residual = x
+            x = self.input_layernorm(x)
+        else:
+            x, residual = self.input_layernorm(x, residual)
+        x = self.self_attn(
+            x, rope, positions, kv_cache, layer_idx, start_pos,
             attn_meta=attn_meta, attn_backend=attn_backend,
         )
-        x = x + attn_out
-        x = x + self.mlp(self.post_attention_layernorm(x))
-        return x
+        x, residual = self.post_attention_layernorm(x, residual)
+        return self.mlp(x) , residual
 
 @register_model("qwen3")
 class Qwen3ForCausalLM(InferenceModel):
@@ -164,19 +185,25 @@ class Qwen3ForCausalLM(InferenceModel):
             # 分页位置由每个请求的元数据决定，不使用共享的连续缓存长度。
             start = 0
         x = self.embed_tokens(input_ids)
+        residual = None
         for i, layer in enumerate(self.layers):
-            x = layer(
-                x, self.rope, positions, kv_cache, i, start,
+            x, residual = layer(
+                x, residual,self.rope, positions, kv_cache, i, start,
                 attn_meta=attn_meta, attn_backend=self.attn_backend,
             )
-        x = self.norm(x)
         if attn_meta is None:
-            last_hidden = x[-1:]
+            last, last_residual = x[-1:], residual[-1:]
         else:
             # 扁平批内每个请求都要保留一行 logits，供 Runner 按请求采样。
             last_indices = attn_meta.query_start_loc[1:].long() - 1
-            last_hidden = x.index_select(0, last_indices)
-        return self.lm_head(last_hidden).float()
+            last = x.index_select(0, last_indices)
+            last_residual = residual.index_select(0, last_indices)
+        return self.lm_head(self.norm(last, last_residual)[0]).float()
+
+    def set_fused_ops(self, enable: bool) -> None:
+        for module in self.modules():
+            if isinstance(module, (Qwen3Attention, Qwen3MLP, RMSNorm)):
+                module.fused = enable
 
     def load_weights(self, weight_loader: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         used: set[str] = set()

@@ -227,9 +227,12 @@ class EngineConfig:
     device: DeviceType = DeviceType.CUDA
     device_index: int = 0
     max_num_seqs: int = 64
+    max_num_batched_tokens: int = 8192
     max_model_len: int = 4096
     dtype: str = "bfloat16"
     seed: int = 0
+    enable_cuda_graph: bool = True
+    enable_fused_ops: bool = True
     # 阶段 6：MoE 专家 offload 到主机内存的比例（0 = 全量常驻显存）
     expert_offload_fraction: float = 0.0
 

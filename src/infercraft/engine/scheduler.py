@@ -1,4 +1,4 @@
-"""连续批调度。优先推进 running 请求，waiting 请求按到达顺序整段 prefill。"""
+"""连续批调度。优先推进 decode，再按 token 预算分块 prefill。"""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 
 from ..kv_cache.block import BlockTable
 from ..kv_cache.block_pool import BlockPool
+from ..kv_cache.prefix import PrefixCache
 from .protocol import FinishReason
 from .sequence import Sequence, SequenceStatus
 
@@ -32,7 +33,7 @@ class Batch:
 class Scheduler:
     """连续批调度器"""
 
-    def __init__(self,max_num_seqs:int,max_num_batched_tokens:int,block_pool:BlockPool)->None:
+    def __init__(self,max_num_seqs:int,max_num_batched_tokens:int,block_pool:BlockPool,*,enable_prefix_caching:bool=False)->None:
         if min(max_num_seqs,max_num_batched_tokens,block_pool.block_size)<=0:
             raise ValueError("Scheduler 的 max_num_seqs/max_num_batched_tokens 必须为正")
         self.max_num_seqs = max_num_seqs
@@ -40,6 +41,7 @@ class Scheduler:
         self.block_pool = block_pool
         self.waiting:deque[Sequence] = deque()
         self.running:list[Sequence] = []
+        self.prefix_cache = PrefixCache(block_pool) if enable_prefix_caching else None
 
     def add_request(self,seq:Sequence)->None:
         """添加一个新请求"""
@@ -47,8 +49,8 @@ class Scheduler:
             raise ValueError(f"只能添加 WAITING 请求，got {seq.status}")
         if any(seq.seq_id == other.seq_id for other in (*self.waiting, *self.running)):
             raise ValueError(f"重复的 seq_id={seq.seq_id}")
-        if not 0 < seq.num_prompt_tokens <= self.max_num_batched_tokens:
-            raise ValueError(f"prompt 长度必须在 [1, {self.max_num_batched_tokens}] 内")
+        if seq.num_prompt_tokens <= 0:
+            raise ValueError("prompt 不能为空")
 
         max_kv_tokens = seq.num_prompt_tokens + seq.sampling_params.max_tokens - 1
         capacity = self.block_pool.block_size * self.block_pool.num_blocks
@@ -62,7 +64,7 @@ class Scheduler:
         if table is None:
             table = BlockTable(block_size=self.block_pool.block_size)
         needed = table.required_blocks(seq.num_computed_tokens + query_len) - len(table)
-        if needed > self.block_pool.num_free_blocks:
+        if needed > self.block_pool.num_free_blocks + self.block_pool.num_cached_blocks:
             return False
         for _ in range(needed):
             table.append(self.block_pool.allocate().block_id)
@@ -80,6 +82,7 @@ class Scheduler:
         budget = self.max_num_batched_tokens
         victims: list[Sequence] = []
 
+        self.running.sort(key=lambda seq: seq.num_pending_tokens > 1)
         while len(batch.seqs) < len(self.running) and budget:
             seq = self.running[len(batch.seqs)]
             query_len = min(seq.num_pending_tokens, budget)
@@ -102,10 +105,15 @@ class Scheduler:
 
         while self.waiting and len(self.running) < self.max_num_seqs and budget:
             seq = self.waiting[0]
-            query_len = seq.num_pending_tokens
-            if seq.preempt_count:
-                query_len = min(query_len, budget)
-            if query_len > budget or not self._ensure_slots(seq, query_len):
+            if self.prefix_cache is not None and seq.block_table is None:
+                matched, blocks = self.prefix_cache.match(seq.all_token_ids)
+                seq.num_computed_tokens = matched
+                seq.block_table = BlockTable(block_size=self.block_pool.block_size, blocks=[b.block_id for b in blocks])
+
+            query_len = min(seq.num_pending_tokens, budget)
+            if not self._ensure_slots(seq, query_len):
+                self._release(seq)
+                seq.num_computed_tokens = 0
                 break
             self.waiting.popleft()
             seq.mark_running()
@@ -121,6 +129,11 @@ class Scheduler:
             raise ValueError(f"sampled_tokens 长度 {len(sampled_tokens)} 与 sample_indices 长度 {len(sample_indices)} 不匹配")
         for seq,query_len in zip(batch.seqs,batch.query_lens):
             seq.num_computed_tokens += query_len
+            if self.prefix_cache is not None:
+                self.prefix_cache.insert(
+                    seq.all_token_ids[:seq.num_computed_tokens],
+                    [self.block_pool.get_block(bid) for bid in seq.block_table.blocks],
+                )
 
         finished: list[Sequence] = []
         for index,token in zip(sample_indices,sampled_tokens):

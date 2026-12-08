@@ -1,11 +1,4 @@
-""" 
-
-命令行入口。
-
-阶段 1 : ``info``,``generate``
-
-"""
-
+"""命令行入口。阶段 1 只有 ``info`` 与 ``generate``；后续阶段各自补子命令。"""
 
 from __future__ import annotations
 
@@ -19,9 +12,9 @@ from .config import ModelConfig
 from .device import default_device
 
 STAGE_STATUS = [
-    ("1", "dense 单序列 + 朴素 KV（Qwen3-0.6B）", "待实现"),
-    ("2", "分页 KV + continuous batching + Triton attention", "待实现"),
-    ("3", "前缀缓存 + chunked prefill + CUDA Graph", "待实现"),
+    ("1", "dense 单序列 + 朴素 KV（Qwen3-0.6B）", "已就绪"),
+    ("2", "分页 KV + continuous batching + Triton attention", "已就绪"),
+    ("3", "前缀缓存 + chunked prefill + CUDA Graph + 算子融合", "已就绪"),
     ("4", "OpenAI 兼容服务 + 流式 + 异步引擎", "待实现"),
     ("5", "Qwen3.5-0.8B 混合线性注意力 + mRoPE + 混合 KV", "待实现"),
     ("6", "Qwen3.6-35B-A3B MoE + GGUF + 专家 offload", "待实现"),
@@ -56,15 +49,21 @@ def _cmd_info(args: argparse.Namespace) -> int:
 
 
 def _cmd_generate(args: argparse.Namespace) -> int:
+    from .config import CacheConfig
     from .engine.protocol import SamplingParams
     from .llm import LLM
 
-    llm = LLM(args.model, device=args.device, max_model_len=args.max_model_len)
+    llm = LLM(
+        args.model, device=args.device, max_model_len=args.max_model_len,
+        cache_config=CacheConfig(num_gpu_blocks=args.num_gpu_blocks, enable_prefix_caching=args.prefix_caching),
+        backend=args.backend, max_num_batched_tokens=args.max_num_batched_tokens,
+        enable_cuda_graph=not args.enforce_eager, enable_fused_ops=not args.disable_fused_ops,
+    )
     params = SamplingParams(
         temperature=0.0 if args.greedy else args.temperature,
         max_tokens=args.max_new_tokens,
     )
-    for out in llm.generate([args.prompt], params, use_chat_template=args.chat):
+    for out in llm.generate(args.prompt, params, use_chat_template=args.chat):
         text = out.outputs[0].text
         print(text)
     stats = llm.last_stats
@@ -90,15 +89,21 @@ def build_parser() -> argparse.ArgumentParser:
     info.add_argument("--model", required=True)
     info.set_defaults(func=_cmd_info)
 
-    gen = sub.add_parser("generate", help="阶段 1：单请求生成")
+    gen = sub.add_parser("generate", help="文本生成（可重复传入 --prompt）")
     gen.add_argument("--model", required=True)
-    gen.add_argument("--prompt", required=True)
+    gen.add_argument("--prompt", required=True, action="append")
     gen.add_argument("--max-new-tokens", type=int, default=128)
     gen.add_argument("--temperature", type=float, default=1.0)
     gen.add_argument("--greedy", action="store_true")
     gen.add_argument("--chat", action="store_true", help="套用 chat template")
     gen.add_argument("--device", default=None, choices=[None, "cuda", "npu", "cpu"])
     gen.add_argument("--max-model-len", type=int, default=None)
+    gen.add_argument("--num-gpu-blocks", type=int, default=None)
+    gen.add_argument("--backend", choices=["paged", "naive"], default=None)
+    gen.add_argument("--max-num-batched-tokens", type=int, default=None)
+    gen.add_argument("--prefix-caching", action="store_true")
+    gen.add_argument("--enforce-eager", action="store_true", help="关闭 decode CUDA Graph")
+    gen.add_argument("--disable-fused-ops", action="store_true")
     gen.set_defaults(func=_cmd_generate)
 
     serve = sub.add_parser("serve", help="阶段 4：HTTP 服务（未实现）")

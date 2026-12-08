@@ -40,6 +40,8 @@ class TestParityWithHF(unittest.TestCase):
             ref = hf(ids).logits[0, -1].float()
 
         ours = Qwen3ForCausalLM.from_pretrained(str(MODEL_DIR), device, dtype)
+        # Stage 1 compares the original SDPA path without stage 3 fusion.
+        ours.set_fused_ops(False)
         cache = NaiveKVCache(
             ours.config.num_hidden_layers,
             len(self.ids),
@@ -73,7 +75,7 @@ class TestParityWithHF(unittest.TestCase):
                 ids, max_new_tokens=32, do_sample=False, pad_token_id=self.tok.eos_token_id
             )[0, len(self.ids) :].tolist()
 
-        llm = LLM(str(MODEL_DIR), device="cuda")
+        llm = LLM(str(MODEL_DIR), device="cuda", backend="naive", enable_fused_ops=False)
         out = llm.generate(
             [self.prompt], SamplingParams(temperature=0.0, max_tokens=32)
         )[0].outputs[0].token_ids

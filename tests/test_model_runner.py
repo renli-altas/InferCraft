@@ -26,6 +26,7 @@ class TestModelRunner(unittest.TestCase):
         runner = self.runner_type.__new__(self.runner_type)
         runner.device = Device(DeviceType.CPU)
         runner.sampler = Sampler(torch.device("cpu"), 0)
+        runner.graph_runner = None
         return runner
 
     def make_mixed_batch(self):

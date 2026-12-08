@@ -24,7 +24,7 @@ class KVCacheBlock:
     block_id:int
     status:BlockStatus = BlockStatus.FREE
     ref_cnt:int = 0
-    hash:str|None = None
+    hash:int|None = None
     # 说明：
     # - ref_cnt > 0 时，status 必为 ACTIVE
     # - ref_cnt == 0 时，status 可为 FREE 或 CACHED

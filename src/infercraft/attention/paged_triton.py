@@ -34,8 +34,9 @@ if triton is not None:
         v_ptr = vcache + slot * WIDTH + col
         k_tile = tl.load(k + token * WIDTH + col, mask=col < WIDTH, other=0)
         v_tile = tl.load(v + token * WIDTH + col, mask=col < WIDTH, other=0)
-        tl.store(k_ptr, k_tile, mask=col < WIDTH)
-        tl.store(v_ptr, v_tile, mask=col < WIDTH)
+        # CUDA Graph pads inactive requests with slot=-1.
+        tl.store(k_ptr, k_tile, mask=(slot >= 0) & (col < WIDTH))
+        tl.store(v_ptr, v_tile, mask=(slot >= 0) & (col < WIDTH))
 
     @triton.jit
     def _kv_offsets(Tables, seq, key_pos, valid, kv_head,

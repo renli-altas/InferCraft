@@ -73,12 +73,14 @@ class TestScheduler(unittest.TestCase):
         scheduler.add_request(first)
         scheduler.add_request(second)
         batch = scheduler.schedule()
-        self.assertEqual(batch.seqs, [first])
+        self.assertEqual(batch.seqs, [first, second])
+        self.assertEqual(batch.query_lens, [3, 1])
+        self.assertEqual(batch.sample_indices, [0])
         scheduler.update(batch, [20])
         batch = scheduler.schedule()
         self.assert_batch_invariants(scheduler, batch)
         self.assertEqual(batch.seqs, [first, second])
-        self.assertEqual(batch.query_lens, [1, 3])
+        self.assertEqual(batch.query_lens, [1, 2])
         self.assertEqual(batch.sample_indices, [0, 1])
 
     def test_finished_request_releases_pages_and_admits_new_request(self):
@@ -205,7 +207,7 @@ class TestScheduler(unittest.TestCase):
             scheduler.add_request(seq)
 
     def test_oversized_or_empty_requests_are_rejected(self):
-        for prompt_len, max_tokens in ((0, 1), (9, 1), (3, 11)):
+        for prompt_len, max_tokens in ((0, 1), (13, 1), (3, 11)):
             scheduler, _ = self.make_scheduler(blocks=3, budget=8)
             with self.subTest(prompt_len=prompt_len, max_tokens=max_tokens):
                 with self.assertRaises(ValueError):
